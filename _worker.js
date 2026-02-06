@@ -28,7 +28,7 @@ export default {
                 case "config/update.sh":
                     return createResponse(generateShScript(url.hostname, token), 200, { "Content-Disposition": 'attachment; filename=update.sh', "Content-Type": "text/plain; charset=utf-8" });
                 default:
-                    return await handleFileOperation(env.KV, fileName, url, token);
+                    return await handleFileOperation(env.KV, fileName, url, token, request);
             }
         } catch (error) {
             console.error("Error:", error);
@@ -43,10 +43,28 @@ export default {
  * @param {String} fileName - 文件名
  * @param {Object} url - URL 实例
  * @param {String} token - 认证 token
+ * @param {Object} request - 请求对象
  */
-async function handleFileOperation(KV, fileName, url, token) {
-    const text = url.searchParams.get('text') || null;
-    const b64 = url.searchParams.get('b64') || null;
+async function handleFileOperation(KV, fileName, url, token, request) {
+  let text = url.searchParams.get('text') || null;
+  let b64 = url.searchParams.get('b64') || null;
+
+  // 如果是 POST/PUT 请求，从请求体中读取内容（支持大文本）
+  if ((request.method === 'POST' || request.method === 'PUT') && !text && !b64) {
+    try {
+      const contentType = request.headers.get('Content-Type') || '';
+      if (contentType.includes('application/json')) {
+        const json = await request.json();
+        text = json.text || null;
+        b64 = json.b64 || null;
+      } else {
+        // 直接读取原始文本
+        text = await request.text();
+      }
+    } catch (error) {
+      console.error('Error reading request body:', error);
+    }
+  }
 
     // 如果没有传递 text 或 b64 参数，尝试从 KV 存储中获取文件内容
     if (!text && !b64) {
@@ -60,8 +78,8 @@ async function handleFileOperation(KV, fileName, url, token) {
     // 如果传递了 text 或 b64 参数，将内容写入 KV 存储
     let content = text || base64Decode(replaceSpacesWithPlus(b64));
     await KV.put(fileName, content);
-    const verifiedContent = await KV.get(fileName, { cacheTtl: 60 });
 
+    const verifiedContent = await KV.get(fileName, { cacheTtl: 60 });
     if (verifiedContent !== content) {
         throw new Error('Content verification failed after write operation');
     }
@@ -116,27 +134,42 @@ function replaceSpacesWithPlus(str) {
  * @param {String} token - 认证 token
  */
 function generateBatScript(domain, token) {
-    return [
-        '@echo off',
-        'chcp 65001',
-        'setlocal',
-        '',
-        `set "DOMAIN=${domain}"`,
-        `set "TOKEN=${token}"`,
-        '',
-        'set "FILENAME=%~nx1"',
-        '',
-        'for /f "delims=" %%i in (\'powershell -command "$content = ((Get-Content -Path \'%cd%/%FILENAME%\' -Encoding UTF8) | Select-Object -First 65) -join [Environment]::NewLine; [convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($content))"\') do set "BASE64_TEXT=%%i"',
-        '',
-        'set "URL=https://%DOMAIN%/%FILENAME%?token=%TOKEN%^&b64=%BASE64_TEXT%"',
-        '',
-        'start %URL%',
-        'endlocal',
-        '',
-        'echo 更新数据完成,倒数5秒后自动关闭窗口...',
-        'timeout /t 5 >nul',
-        'exit'
-    ].join('\r\n');
+  return [
+    '@echo off',
+    'chcp 65001',
+    'setlocal',
+    '',
+    `set "DOMAIN=${domain}"`,
+    `set "TOKEN=${token}"`,
+    '',
+    'set "FILENAME=%~nx1"',
+    '',
+    'if "%~1"=="" (',
+    '    echo 请拖放文件到本脚本上',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    '',
+    'if not exist "%~1" (',
+    '    echo 文件不存在: %~1',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    '',
+    'echo 正在上传文件: %FILENAME%',
+    '',
+    'powershell -command "try { $content = Get-Content -Path \'%1\' -Raw -Encoding UTF8; $url = \"https://%DOMAIN%/%FILENAME%?token=%TOKEN%\"; $body = [System.Text.Encoding]::UTF8.GetBytes($content); $req = [System.Net.WebRequest]::Create($url); $req.Method = \'POST\'; $req.ContentType = \'text/plain; charset=utf-8\'; $req.ContentLength = $body.Length; $stream = $req.GetRequestStream(); $stream.Write($body, 0, $body.Length); $stream.Close(); $resp = $req.GetResponse(); $reader = New-Object System.IO.StreamReader($resp.GetResponseStream()); $result = $reader.ReadToEnd(); $reader.Close(); Write-Host \"上传成功\"; Write-Host $result } catch { Write-Host \"上传失败: $_\"; exit 1 }"',
+    '',
+    'if errorlevel 1 (',
+    '    echo 上传失败',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    '',
+    'echo 更新数据完成,倒数5秒后自动关闭窗口...',
+    'timeout /t 5 >nul',
+    'exit'
+  ].join('\r\n');
 }
 
 /**
@@ -145,18 +178,22 @@ function generateBatScript(domain, token) {
  * @param {String} token - 认证 token
  */
 function generateShScript(domain, token) {
-    return `#!/bin/bash
+  return `#!/bin/bash
 export LANG=zh_CN.UTF-8
 DOMAIN="${domain}"
 TOKEN="${token}"
-if [ -n "$1" ]; then 
-  FILENAME="$1"
+
+if [ -n "$1" ]; then
+    FILENAME="$1"
 else
-  echo "无文件名"
-  exit 1
+    echo "无文件名"
+    exit 1
 fi
-BASE64_TEXT=$(head -n 65 $FILENAME | base64 -w 0)
-curl -k "https://\${DOMAIN}/\${FILENAME}?token=\${TOKEN}&b64=\${BASE64_TEXT}"
+
+# 读取文件内容并通过 POST 请求体发送（支持大文件）
+curl -k -X POST "https://\${DOMAIN}/\${FILENAME}?token=\${TOKEN}" \\
+    -H "Content-Type: text/plain; charset=utf-8" \\
+    --data-binary "@\${FILENAME}"
 echo "更新数据完成"
 `;
 }
@@ -272,7 +309,7 @@ function configHTML(domain, token) {
             <strong>服务域名:</strong> ${domain}<br>
             <strong>TOKEN:</strong> ${token}<br>
         </p>
-        <p class="tips"><strong>注意!</strong> 因URL长度内容所限，脚本更新方式一次最多更新65行内容</p>
+        <p class="tips"><strong>注意!</strong> 脚本已支持 POST 请求体传输，不再限制文件大小</p>
         <div class="flex-row">
             <h2>Windows 脚本:</h2>
             <button class="download-button" onclick="window.open('https://${domain}/config/update.bat?token=${token}&t=' + Date.now(), '_blank')">点击下载</button>
